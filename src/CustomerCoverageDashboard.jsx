@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import EmailComposeModal from "./components/EmailComposeModal.jsx";
 
+// same endpoint used by the modal
+const DRAFT_URL = "http://10.112.30.10:8692/v1/email/draft";
+
 export default function CustomerCoverageDashboard({
   customerId,
   activeAccountsOnly = true,
@@ -11,10 +14,17 @@ export default function CustomerCoverageDashboard({
   const [error, setError] = useState(null);
   const [openCompose, setOpenCompose] = useState(false);
 
+  // NEW: prefetched draft state
+  const [prefetchLoading, setPrefetchLoading] = useState(false);
+  const [prefetchedSubject, setPrefetchedSubject] = useState("");
+  const [prefetchedBody, setPrefetchedBody] = useState("");
+  const [prefetchError, setPrefetchError] = useState(null);
+
   const API_URL = `http://10.112.30.10:8000/customers/${encodeURIComponent(
     customerId
   )}/coverage?active_accounts_only=${activeAccountsOnly}`;
 
+  // 1) Load coverage rows
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -53,8 +63,59 @@ export default function CustomerCoverageDashboard({
     }));
   }, [rows]);
 
+  // 2) Prefetch the draft as soon as we have items (page load or when rows update)
+  useEffect(() => {
+    if (!itemsForEmail.length) return; // wait until rows loaded
+    let aborted = false;
+
+    (async () => {
+      try {
+        setPrefetchLoading(true);
+        setPrefetchError(null);
+        const payload = {
+          items: itemsForEmail,
+          customer_name: "Customer",
+          portal_link: "https://example.com/profile",
+          model: "phi3:mini",
+        };
+
+        // Simple POST to draft endpoint
+        const res = await fetch(DRAFT_URL, {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+          keepalive: true,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        const json = await res.json();
+        if (!aborted) {
+          setPrefetchedSubject(
+            typeof json.subject === "string" ? json.subject : ""
+          );
+          if (typeof json.body === "string") setPrefetchedBody(json.body);
+          else if (json && json.body && typeof json.body.text === "string")
+            setPrefetchedBody(json.body.text);
+        }
+      } catch (err) {
+        if (!aborted)
+          setPrefetchError(err?.message || "Failed to prefetch draft");
+      } finally {
+        if (!aborted) setPrefetchLoading(false);
+      }
+    })();
+
+    return () => {
+      aborted = true;
+    };
+  }, [itemsForEmail]);
+
   function handleSendEmail() {
-    setOpenCompose(true); // open modal, it will auto-start streaming
+    // by now, prefetchedSubject/body should be ready (or show generating state in modal)
+    setOpenCompose(true);
   }
 
   return (
@@ -183,6 +244,14 @@ export default function CustomerCoverageDashboard({
             </div>
           )}
         </section>
+
+        {/* Prefetch status (optional, tiny helper text) */}
+        {prefetchLoading && <div className="muted">Preparing email draft…</div>}
+        {prefetchError && (
+          <div className="error" style={{ padding: "0 8px" }}>
+            Failed to prefetch draft: {prefetchError}
+          </div>
+        )}
       </main>
 
       {/* Sticky footer action */}
@@ -195,7 +264,7 @@ export default function CustomerCoverageDashboard({
         </div>
       </div>
 
-      {/* Compose modal */}
+      {/* Compose modal (receives prefetched subject/body) */}
       <EmailComposeModal
         open={openCompose}
         onClose={() => setOpenCompose(false)}
@@ -203,6 +272,8 @@ export default function CustomerCoverageDashboard({
         defaultCustomerName="Customer"
         defaultPortalLink="https://example.com/profile"
         defaultModel="phi3:mini"
+        initialSubject={prefetchedSubject}
+        initialBody={prefetchedBody}
       />
     </div>
   );

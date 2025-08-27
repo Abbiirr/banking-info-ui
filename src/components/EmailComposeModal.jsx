@@ -1,18 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
-/** Adjust these for your backend */
-const DRAFT_STREAM_URL = "http://10.112.30.10:8692/v1/email/draft/sse";
+/** Endpoints (non-stream) */
+const DRAFT_URL = "http://10.112.30.10:8692/v1/email/draft";
 const CONFIRM_SEND_URL = "http://10.112.30.10:8692/v1/email/send";
 
 const DEBUG = true; // flip off to silence logs
 
-// Build a shell-safe single-line curl
+// Build a shell-safe single-line curl (for logging)
 function toCurl({ url, method = "POST", headers = {}, bodyObj }) {
   const headerFlags = Object.entries(headers)
     .map(([k, v]) => `-H '${k}: ${v}'`)
     .join(" ");
   const body = bodyObj != null ? JSON.stringify(bodyObj, null, 2) : null;
-  // escape single quotes for safe bash literal
   const escaped = body ? body.replace(/'/g, "'\\''") : null;
   const dataFlag = body ? `-d '${escaped}'` : "";
   return `curl -X '${method}' '${url}' ${headerFlags} ${dataFlag}`.trim();
@@ -25,6 +24,9 @@ export default function EmailComposeModal({
   defaultCustomerName = "Customer",
   defaultPortalLink = "https://example.com/profile",
   defaultModel = "phi3:mini",
+  /** NEW: prefetched values from the parent so the modal is ready instantly */
+  initialSubject = "",
+  initialBody = "",
 }) {
   const [to, setTo] = useState("");
   const [subject, setSubject] = useState(
@@ -34,12 +36,13 @@ export default function EmailComposeModal({
   const [portalLink, setPortalLink] = useState(defaultPortalLink);
   const [model, setModel] = useState(defaultModel);
 
-  const [streaming, setStreaming] = useState(false);
-  const [draft, setDraft] = useState(""); // streamed email body (text/markdown/json-as-text)
+  // We keep these names to preserve your UI/structure
+  const [streaming, setStreaming] = useState(false); // used as "loading"
+  const [draft, setDraft] = useState(""); // email body
   const [error, setError] = useState(null);
   const controllerRef = useRef(null);
 
-  // Build payload for the draft request
+  // Build payload (kept for "Regenerate" which still works)
   const payload = useMemo(
     () => ({
       items,
@@ -50,163 +53,80 @@ export default function EmailComposeModal({
     [items, customerName, portalLink, model]
   );
 
+  // Seed the modal with prefetched subject/body when it opens or changes
   useEffect(() => {
-    if (!open) {
-      stopStream();
-      setDraft("");
-      setError(null);
-      return;
-    }
-    startStream();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+    if (!open) return;
+    if (initialSubject) setSubject(initialSubject);
+    if (initialBody) setDraft(initialBody);
+    setError(null);
+  }, [open, initialSubject, initialBody]);
 
-  function stopStream() {
+  function stopRequest() {
     if (controllerRef.current) {
-      if (DEBUG) console.log("[draft] aborting stream");
-      controllerRef.current.abort();
+      if (DEBUG) console.log("[draft] aborting request");
+      controllerRef.current.abort(); // Abort fetch (MDN AbortController)
       controllerRef.current = null;
     }
     setStreaming(false);
   }
 
-  async function startStream() {
-    stopStream();
+  // Keep the old "Regenerate" behavior in case the user wants a new draft
+  async function generateDraft() {
+    stopRequest();
     setDraft("");
     setError(null);
+
     const controller = new AbortController();
     controllerRef.current = controller;
     setStreaming(true);
 
     const headers = {
-      Accept: "text/event-stream", // <- important for SSE
-      "Content-Type": "application/json", // <- we're POSTing JSON
+      Accept: "application/json",
+      "Content-Type": "application/json",
     };
 
-    // Log the exact curl you’re sending
     if (DEBUG) {
       console.log(
         "[draft] curl:\n" +
-          toCurl({
-            url: DRAFT_STREAM_URL,
-            method: "POST",
-            headers,
-            bodyObj: payload,
-          })
+          toCurl({ url: DRAFT_URL, method: "POST", headers, bodyObj: payload })
       );
     }
 
     try {
-      const res = await fetch(DRAFT_STREAM_URL, {
+      const res = await fetch(DRAFT_URL, {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
-        signal: controller.signal,
+        signal: controller.signal, // allows cancel
+        keepalive: true, // allow request to outlive page if needed
       });
 
       if (DEBUG) console.log("[draft] status =", res.status);
-
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
-      // Read & parse SSE stream over POST using ReadableStream
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-      let currentEvent = "message"; // default event name if none provided
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) {
-          if (DEBUG) console.log("[draft] stream done");
-          break;
-        }
-
-        buffer += decoder.decode(value, { stream: true });
-
-        // SSE messages are separated by a blank line
-        const parts = buffer.split("\n\n");
-        buffer = parts.pop() ?? ""; // keep partial
-
-        for (const block of parts) {
-          const lines = block.split("\n");
-          // reset for each block; spec allows multiple `event:` lines but last wins
-          currentEvent = "message";
-          let dataLines = [];
-
-          for (const raw of lines) {
-            const line = raw.trimEnd();
-            if (!line) continue;
-            if (line.startsWith("event:")) {
-              currentEvent = line.slice(6).trim();
-            } else if (line.startsWith("data:")) {
-              dataLines.push(line.slice(5).trimStart());
-            }
-            // (id: and retry: are ignored in this client)
-          }
-
-          const dataStr = dataLines.join("\n");
-          if (DEBUG)
-            console.log(`[draft] event=${currentEvent} data=`, dataStr);
-
-          // stop tokens
-          if (dataStr === "[DONE]" || currentEvent === "done") {
-            stopStream();
-            continue;
-          }
-
-          // Try JSON, else treat as text token
-          let parsed = null;
-          try {
-            parsed = dataStr ? JSON.parse(dataStr) : null;
-          } catch {}
-
-          if (parsed && typeof parsed === "object") {
-            // Handle your sample shapes:
-            // - delta tokens: { delta: "..." }
-            // - final JSON: { subject: "...", body: "..." }
-            if (typeof parsed.subject === "string") setSubject(parsed.subject);
-            if (typeof parsed.delta === "string")
-              setDraft((d) => d + parsed.delta);
-            else if (typeof parsed.content === "string")
-              setDraft((d) => d + parsed.content);
-            else if (typeof parsed.text === "string")
-              setDraft((d) => d + parsed.text);
-            else if (typeof parsed.email === "string")
-              setDraft((d) => d + parsed.email);
-            else if (typeof parsed.body === "string") {
-              // For `event: final` your server sends a whole body string → replace if empty, else append.
-              setDraft((d) => (d ? d + "\n" + parsed.body : parsed.body));
-            }
-          } else if (dataStr) {
-            // plain text tokens (your server sends many tiny tokens)
-            setDraft((d) => d + dataStr + "\n");
-          }
-        }
+      const json = await res.json();
+      if (typeof json.subject === "string") setSubject(json.subject);
+      if (typeof json.body === "string") setDraft(json.body);
+      else if (json && json.body && typeof json.body.text === "string") {
+        setDraft(json.body.text);
       }
-
-      setStreaming(false);
     } catch (err) {
       if (err?.name === "AbortError") {
         if (DEBUG) console.log("[draft] aborted");
         return;
       }
-      setError(err?.message || "Stream failed");
-      setStreaming(false);
+      setError(err?.message || "Draft request failed");
       console.error("[draft] error:", err);
+    } finally {
+      setStreaming(false);
     }
   }
 
   async function handleConfirmSend() {
     try {
       if (!to) return alert("Please enter recipient email.");
-      const sendBody = {
-        to,
-        subject,
-        body: draft,
-        // include any additional fields (customer_id, etc.) if your API expects them
-      };
+      const sendBody = { to, subject, body: draft };
 
-      // Log confirm request as curl
       if (DEBUG) {
         console.log(
           "[confirm] curl:\n" +
@@ -229,6 +149,7 @@ export default function EmailComposeModal({
           Accept: "application/json",
         },
         body: JSON.stringify(sendBody),
+        keepalive: true,
       });
 
       if (DEBUG) console.log("[confirm] status =", res.status);
@@ -251,11 +172,11 @@ export default function EmailComposeModal({
             <div className="compose__title">New message</div>
             <div className="compose__actions">
               {!streaming ? (
-                <button className="btn btn-ghost" onClick={startStream}>
+                <button className="btn btn-ghost" onClick={generateDraft}>
                   Regenerate
                 </button>
               ) : (
-                <button className="btn btn-ghost" onClick={stopStream}>
+                <button className="btn btn-ghost" onClick={stopRequest}>
                   Stop
                 </button>
               )}
@@ -320,7 +241,7 @@ export default function EmailComposeModal({
               {draft ? (
                 <pre className="stream-pre">{draft}</pre>
               ) : streaming ? (
-                <div className="muted">Streaming draft…</div>
+                <div className="muted">Generating draft…</div>
               ) : error ? (
                 <div className="error">Error: {error}</div>
               ) : (
