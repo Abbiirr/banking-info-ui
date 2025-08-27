@@ -23,7 +23,6 @@ export default function App() {
     );
   }
 
-  // Initial page — perfectly centered
   return (
     <div className="center-page">
       <div className="container">

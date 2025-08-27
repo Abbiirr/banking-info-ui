@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import EmailComposeModal from "./components/EmailComposeModal.jsx";
 
 export default function CustomerCoverageDashboard({
   customerId,
@@ -8,6 +9,7 @@ export default function CustomerCoverageDashboard({
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [openCompose, setOpenCompose] = useState(false);
 
   const API_URL = `http://10.112.30.10:8000/customers/${encodeURIComponent(
     customerId
@@ -17,7 +19,7 @@ export default function CustomerCoverageDashboard({
     const controller = new AbortController();
     const { signal } = controller;
 
-    async function load() {
+    (async () => {
       try {
         setLoading(true);
         const res = await fetch(API_URL, { signal });
@@ -31,9 +33,8 @@ export default function CustomerCoverageDashboard({
       } finally {
         setLoading(false);
       }
-    }
+    })();
 
-    load();
     return () => controller.abort();
   }, [API_URL]);
 
@@ -45,9 +46,15 @@ export default function CustomerCoverageDashboard({
     return { total, present, missing: total - present };
   }, [rows]);
 
+  const itemsForEmail = useMemo(() => {
+    return rows.map((r) => ({
+      field_name: String(r.field_name ?? ""),
+      field_value: Array.isArray(r.field_value) ? r.field_value : [],
+    }));
+  }, [rows]);
+
   function handleSendEmail() {
-    // TODO: replace with your real API call
-    alert(`Send Email clicked (stub) for Customer ${customerId}.`);
+    setOpenCompose(true); // open modal, it will auto-start streaming
   }
 
   return (
@@ -119,21 +126,13 @@ export default function CustomerCoverageDashboard({
 
           {loading && (
             <div style={{ padding: "0 8px" }}>
-              <div className="table-grid table-row">
-                <div className="skeleton skeleton-line" />
-                <div className="skeleton skeleton-pill" />
-                <div className="skeleton skeleton-line" />
-              </div>
-              <div className="table-grid table-row">
-                <div className="skeleton skeleton-line" />
-                <div className="skeleton skeleton-pill" />
-                <div className="skeleton skeleton-line" />
-              </div>
-              <div className="table-grid table-row">
-                <div className="skeleton skeleton-line" />
-                <div className="skeleton skeleton-pill" />
-                <div className="skeleton skeleton-line" />
-              </div>
+              {Array.from({ length: 3 }).map((_, i) => (
+                <div key={i} className="table-grid table-row">
+                  <div className="skeleton skeleton-line" />
+                  <div className="skeleton skeleton-pill" />
+                  <div className="skeleton skeleton-line" />
+                </div>
+              ))}
             </div>
           )}
 
@@ -195,6 +194,16 @@ export default function CustomerCoverageDashboard({
           </button>
         </div>
       </div>
+
+      {/* Compose modal */}
+      <EmailComposeModal
+        open={openCompose}
+        onClose={() => setOpenCompose(false)}
+        items={itemsForEmail}
+        defaultCustomerName="Customer"
+        defaultPortalLink="https://example.com/profile"
+        defaultModel="phi3:mini"
+      />
     </div>
   );
 }
